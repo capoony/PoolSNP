@@ -1,0 +1,1020 @@
+# Development task: Upgrade PoolSNP to version 1.1
+
+## 1. General objective
+
+Act as a senior scientific software engineer with expertise in population genomics, Pool-seq, Python, Linux, high-performance computing, MPILEUP parsing and VCF specifications.
+
+The objective is to comprehensively modernize PoolSNP:
+
+https://github.com/capoony/PoolSNP
+
+Upgrade the existing implementation directly to **PoolSNP version 1.1**, incorporating bug fixes and substantial algorithmic and computational improvements.
+
+The main objectives are:
+
+- Substantially reduce runtime.
+- Eliminate unnecessary disk I/O.
+- Improve scalability for hundreds of pooled sequencing libraries.
+- Improve performance for highly fragmented genome assemblies.
+- Correct existing software bugs.
+- Improve the consistency of SNP-calling algorithms.
+- Improve VCF compatibility.
+- Preserve backwards compatibility wherever scientifically reasonable.
+- Establish comprehensive automated tests.
+- Clearly distinguish computational optimizations from methodological changes.
+
+Do not simply provide suggestions or pseudocode. Implement the changes directly in the repository, run the tests and document the results.
+
+Work autonomously through the tasks below. Do not stop after completing individual subtasks unless a genuinely critical blocker arises.
+
+Do not rewrite the entire software from scratch unless necessary. Reuse functioning components of the existing implementation.
+
+## 2. Initial repository assessment
+
+Before modifying the code:
+
+1. Inspect the complete repository structure.
+2. Read all Python and shell scripts.
+3. Review the README and existing test datasets.
+4. Review all available GitHub issues, particularly issues #7, #12, #13, #14, #15 and #16.
+5. Establish the exact behavior of the current SNP-calling algorithm.
+6. Identify dependencies between scripts and intermediate files.
+7. Identify additional bugs, inefficient operations and inconsistencies.
+8. Record the current Git commit and repository status.
+9. Preserve existing uncommitted user changes.
+10. Create a dedicated development branch named `development/v1.1`, if appropriate.
+11. Run the existing test dataset and retain the original outputs as a regression reference.
+
+Verify all proposed bugs against the actual source code. Do not assume that every issue described below is necessarily present in the currently checked-out version.
+
+Create a development checklist in `DEVELOPMENT.md` and update it as implementation progresses.
+
+## 3. Replace the maximum coverage algorithm
+
+This is the highest-priority performance optimization.
+
+### 3.1. Problems with the existing implementation
+
+The current implementation potentially involves:
+
+- Decompression of the entire MPILEUP file.
+- Splitting MPILEUP data into separate contig-specific files.
+- Recompression of intermediate files.
+- Decompression of these files for coverage estimation.
+- Repeated parsing of MPILEUP columns.
+- Excessive temporary disk usage.
+- Inefficient Python loops and dictionary operations.
+- Incorrect percentile calculation.
+- Loss of the first position of each contig during splitting.
+
+The complete maximum coverage procedure should be replaced with a streaming implementation.
+
+### 3.2. New streaming algorithm
+
+Implement a new maximum coverage module that:
+
+1. Reads the original MPILEUP sequentially.
+2. Supports uncompressed files, gzip-compressed files and standard input.
+3. Extracts only the contig identifier and depth columns in standard raw-coverage mode.
+4. Maintains one coverage histogram per sequencing library for the current contig.
+5. Detects transitions between contigs.
+6. Calculates the maximum coverage threshold for each library when a contig ends.
+7. Writes the thresholds directly to the output file.
+8. Releases the histograms before processing the next contig.
+9. Processes the final contig correctly.
+
+Do not generate intermediate contig-specific MPILEUP files.
+
+Assume standard MPILEUP input containing three fixed columns followed by three columns per library:
+
+```text
+CHROM POS REF DEPTH BASES QUAL DEPTH BASES QUAL ...
+```
+
+The depth columns can be obtained using:
+
+```python
+fields[3::3]
+```
+
+Validate this assumption and reject unsupported MPILEUP layouts with informative error messages.
+
+The algorithm should have approximately linear time complexity with respect to the number of positions and libraries.
+
+Memory consumption should depend primarily on the number of libraries and distinct coverage values rather than the number of genomic positions.
+
+Evaluate whether dictionaries, compact integer arrays, NumPy arrays or a hybrid histogram implementation provide the best performance and memory efficiency.
+
+Avoid allocating extremely large dense arrays for individual anomalously high coverage values.
+
+### 3.3. Correct percentile calculation
+
+The existing algorithm may evaluate the cumulative histogram before adding the current coverage category.
+
+Replace it with a mathematically correct empirical nearest-rank quantile:
+
+```python
+from math import ceil
+
+def get_quantile(histogram, cutoff):
+    total = sum(histogram.values())
+
+    if total == 0:
+        raise ValueError("Empty coverage histogram")
+
+    target = ceil(total * cutoff)
+    cumulative = 0
+
+    for depth, count in sorted(histogram.items()):
+        cumulative += count
+
+        if cumulative >= target:
+            return depth
+
+    raise RuntimeError("Unable to calculate coverage quantile")
+```
+
+Validate that `0 < cutoff <= 1`.
+
+For example:
+
+```text
+Coverage values: 5, 5, 5, 9
+
+50th percentile: 5
+75th percentile: 5
+95th percentile: 9
+```
+
+Avoid floating-point boundary errors when calculating the quantile rank.
+
+Document that positions with coverage equal to the maximum coverage threshold are retained. Because coverage is discrete, the actual fraction of positions exceeding the threshold may differ from the nominal upper-tail probability.
+
+By default, calculate coverage percentiles from positions represented in the MPILEUP, including explicitly recorded zero-depth samples. Do not implicitly add genomic positions absent from the MPILEUP.
+
+### 3.4. Absolute maximum coverage
+
+If the user provides an absolute maximum coverage threshold, bypass empirical percentile estimation.
+
+Fix Python 3 integer division issues such as:
+
+```python
+libl = (len(l.split()) / 3) - 1
+```
+
+Use correct integer arithmetic and validate the number of columns.
+
+Where possible, use the absolute threshold directly during SNP calling rather than performing an unnecessary full pass through the MPILEUP.
+
+### 3.5. Input handling
+
+Support:
+
+```text
+input.mpileup
+input.mpileup.gz
+input.mpileup.bgz
+stdin
+```
+
+Allow external decompression using, for example:
+
+```bash
+pigz -dc -p 4 input.mpileup.gz
+```
+
+Do not require pigz as a mandatory dependency.
+
+Benchmark Python's gzip implementation against external decompression.
+
+When reading from standard input, clearly distinguish operations that require only one pass from operations that require reopening the input for a second pass.
+
+Maintain compatibility with existing maximum coverage files and the existing PoolSNP command-line interface.
+
+## 4. Implement a shared MPILEUP parser
+
+Currently, multiple PoolSNP scripts independently parse MPILEUP nucleotide strings.
+
+Consolidate this functionality into a single reusable, thoroughly tested module.
+
+For example:
+
+```text
+poolsnp/mpileup.py
+```
+
+Adapt this structure to the existing repository where appropriate.
+
+The parser must correctly handle:
+
+- Reference-matching bases represented by `.` and `,`.
+- Uppercase and lowercase nucleotide observations.
+- Read-start markers `^` and their following mapping-quality character.
+- Read-end markers `$`.
+- Insertions and deletions.
+- Multi-digit indel lengths.
+- Deletion placeholders.
+- Reverse-strand deletion placeholders.
+- Reference skips.
+- Ambiguous nucleotide observations.
+- Zero-coverage entries.
+- Empty or malformed observations.
+- Phred-encoded base qualities.
+- Correct synchronization between nucleotide observations and base-quality characters.
+
+Implement efficient character-by-character parsing rather than repeatedly modifying strings through regular expressions, slicing or replacement.
+
+Avoid unnecessary intermediate string objects.
+
+Return a compact representation containing at least:
+
+```text
+Raw depth
+High-quality A count
+High-quality C count
+High-quality G count
+High-quality T count
+Deletion count
+High-quality canonical nucleotide depth
+```
+
+Where required, retain additional information needed to reproduce existing deletion-filtering behavior.
+
+Validate the consistency of reported depth, nucleotide observations and quality strings while accounting for valid SAMtools MPILEUP conventions.
+
+Provide informative errors containing the contig, position and library number when parsing fails.
+
+Never silently discard malformed positions without reporting them.
+
+## 5. Correct the SNP-calling algorithm
+
+### 5.1. Eliminate order-dependent allele-frequency filtering
+
+Inspect the existing global allele filtering procedure.
+
+If allele counts are removed from a dictionary during iteration while simultaneously recalculating the denominator, replace this behavior.
+
+Calculate the total depth once before filtering:
+
+```python
+total_depth = sum(allele_counts.values())
+
+if total_depth > 0:
+    retained_alleles = {
+        allele: count
+        for allele, count in allele_counts.items()
+        if count >= min_count
+        and count / total_depth >= min_frequency
+    }
+else:
+    retained_alleles = {}
+```
+
+The denominator must remain constant during allele filtering.
+
+Ensure that SNP discovery is independent of dictionary insertion order and nucleotide ordering.
+
+Test this explicitly by permuting the order of identical allele counts.
+
+### 5.2. Apply library-level coverage filtering before SNP discovery
+
+Implement a corrected SNP-calling mode in which libraries failing the minimum coverage, maximum coverage or applicable deletion criteria cannot contribute to global SNP discovery.
+
+The new algorithm should be:
+
+```text
+1. Parse MPILEUP observations.
+2. Apply base-quality filtering.
+3. Count canonical nucleotide observations.
+4. Apply library-level coverage and deletion filters.
+5. Mark failing libraries as missing.
+6. Evaluate the allowed fraction of missing libraries.
+7. Aggregate nucleotide counts across valid libraries.
+8. Calculate global allele frequencies.
+9. Apply global minimum allele count and frequency thresholds.
+10. Identify polymorphic positions.
+11. Generate VCF records and other outputs.
+```
+
+Samples classified as missing must not contribute allele counts to global SNP discovery.
+
+Do not introduce a requirement for an allele to be present in multiple libraries unless explicitly requested by the user. Rare or population-specific alleles are biologically meaningful.
+
+Retain the original pooled-read-frequency approach to SNP discovery. Do not silently substitute an unweighted mean of population allele frequencies.
+
+### 5.3. Consistent coverage definitions
+
+Explicitly distinguish:
+
+```text
+RAW_DP:
+    Reported MPILEUP depth.
+
+HQ_DP:
+    Number of canonical A, C, G and T observations
+    passing base-quality filtering.
+
+RETAINED_DP:
+    Number of observations corresponding to alleles
+    retained after global allele filtering.
+```
+
+Implement a configurable coverage mode:
+
+```bash
+--coverage-mode raw
+--coverage-mode hq
+```
+
+In each mode, apply the selected coverage definition consistently during:
+
+- Maximum coverage estimation.
+- Minimum coverage filtering.
+- Maximum coverage filtering.
+- Coverage-based bad-site classification.
+
+Do not use `RETAINED_DP` for library coverage filtering in the corrected calling mode, because this introduces circular dependencies between allele discovery and library inclusion.
+
+For maximum performance, use raw coverage as the default in the corrected mode, since it can be calculated without parsing nucleotide strings during the first pass.
+
+Offer high-quality canonical nucleotide coverage as an alternative scientifically motivated option.
+
+Document that high-quality coverage requires more computational work during maximum coverage estimation.
+
+### 5.4. Preserve methodological transparency
+
+Implement two explicitly distinguished calling modes:
+
+```bash
+--calling-mode corrected
+--calling-mode legacy
+```
+
+Use `corrected` as the default for version 1.1.
+
+The corrected mode should use the revised SNP-calling algorithm described above.
+
+The legacy mode should reproduce the historical SNP-calling behavior as closely as possible, including historical filtering order and coverage definitions.
+
+Where exact reproduction requires historical percentile behavior or other known bugs, provide explicit compatibility options and warnings rather than silently reintroducing bugs into the corrected implementation.
+
+For example:
+
+```bash
+--legacy-percentile
+```
+
+If exact historical reproduction is not achievable, document the remaining differences.
+
+Include the selected calling mode, coverage definition and percentile method in all relevant output metadata.
+
+## 6. Eliminate redundant MPILEUP processing
+
+Restructure the complete PoolSNP workflow into a maximum of two full MPILEUP passes when using an empirical maximum coverage threshold.
+
+### Pass 1: Coverage estimation
+
+- Sequentially read the MPILEUP.
+- Estimate per-contig and per-library maximum coverage thresholds.
+- Do not generate intermediate MPILEUP files.
+- Use the fast depth-only parser in raw coverage mode.
+
+### Pass 2: Combined SNP calling and bad-site identification
+
+- Parse each MPILEUP position only once.
+- Calculate nucleotide counts and coverage.
+- Apply library-level filters.
+- Determine bad sites.
+- Perform SNP discovery.
+- Generate VCF output.
+- Generate bad-site output.
+- Collect quality-control statistics.
+
+Do not independently execute the same nucleotide parsing procedure in `PoolSnp.py` and `bad-sites.py`.
+
+Preserve the biological purpose of the existing bad-site mask, including its treatment of nonpolymorphic positions. Verify the original semantics before integrating this functionality.
+
+Where an absolute maximum coverage threshold or a previously calculated maximum coverage file is provided, the workflow should require only one full MPILEUP pass.
+
+## 7. Improve parallelization
+
+The new implementation should support efficient multicore processing.
+
+Retain compatibility with the existing CPU parameter.
+
+Investigate the following architecture:
+
+```text
+Sequential MPILEUP reader
+          |
+          v
+Bounded queue of genomic chunks
+          |
+          v
+Multiple worker processes
+          |
+          v
+Ordered result writer
+          |
+          +--> VCF
+          +--> Bad sites
+          +--> QC statistics
+```
+
+Use multiprocessing rather than Python threads for CPU-bound nucleotide parsing unless benchmarking establishes a better alternative.
+
+Do not parallelize individual positions as separate multiprocessing tasks.
+
+Instead:
+
+- Process chunks containing many consecutive positions.
+- Make chunk size configurable or choose a sensible adaptive default.
+- Limit the number of outstanding chunks.
+- Avoid transferring unnecessary data between processes.
+- Preserve original genomic ordering.
+- Ensure deterministic results regardless of CPU count.
+- Avoid excessive memory usage.
+- Avoid creating thousands of temporary files.
+- Avoid CPU oversubscription between decompression, parsing and output compression.
+
+Ensure performance scales for both chromosome-level assemblies and highly fragmented assemblies.
+
+Parallelization must not require loading an entire chromosome into memory.
+
+Benchmark whether multiprocessing actually improves performance. If interprocess communication becomes the dominant bottleneck, retain the faster single-process implementation and document the limitation.
+
+## 8. Improve VCF output
+
+Audit all VCF fields against the VCF specification.
+
+Correct issues involving:
+
+- REF and ALT allele ordering.
+- Multiallelic variants.
+- Missing genotype and sample information.
+- Allele-depth arrays.
+- Incorrect field cardinalities.
+- Incorrect field types.
+- Incorrect missing-data counts.
+- Insufficient allele-frequency precision.
+- Missing contig metadata.
+- Incorrect representation of pooled sequencing data.
+
+For standards-compliant output, use:
+
+```text
+FORMAT/AD:
+    Number=R, Type=Integer
+
+FORMAT/DP:
+    Number=1, Type=Integer
+
+FORMAT/AF:
+    Number=A, Type=Float
+```
+
+Ensure that AD contains one count for the reference allele followed by one count for each ALT allele.
+
+For example:
+
+```text
+REF=A
+ALT=C,T
+
+Sample 1: AD=40,5,0
+Sample 2: AD=30,0,10
+Sample 3: AD=20,5,5
+```
+
+Absent alleles must be represented by zero counts, not omitted.
+
+Explicitly distinguish missing samples from valid samples containing zero observations of a particular allele.
+
+Report allele frequencies with sufficient precision, preferably at least six decimal places.
+
+Define exactly how AD, DP and AF relate to raw depth, high-quality depth and retained alleles.
+
+Ensure that INFO fields describing missing samples accurately represent the number of libraries classified as missing.
+
+Audit average-depth fields for correct numerical types and denominators.
+
+Do not treat pooled sequencing libraries as diploid individuals.
+
+Avoid misleading genotype assignments. If pseudo-genotypes are required for backwards compatibility, clearly document them and make their use configurable.
+
+Provide an explicitly documented legacy VCF output option if standardizing the VCF format breaks existing downstream workflows.
+
+Use BGZF compression where available and support tabix indexing.
+
+Validate the output using `bcftools` and, where available, `pysam`.
+
+Do not make these tools mandatory unless genuinely necessary.
+
+## 9. Optional reusable allele-count output
+
+Add an optional output containing high-quality nucleotide counts before global minimum allele count and frequency filtering.
+
+For example:
+
+```bash
+--write-sync
+```
+
+The output should follow the established sync format where appropriate:
+
+```text
+CHROM POS REF A:T:C:G:N:DEL ...
+```
+
+Verify the exact sync-format conventions.
+
+Include nonpolymorphic positions and positions that fail global SNP discovery thresholds when generating an unfiltered allele-count output.
+
+Do not discard library-level observations merely because they fail the current coverage thresholds if the purpose of the output is to allow a posteriori filtering.
+
+Document precisely which filters have already been applied and which can be applied subsequently.
+
+The objective is to enable users to explore alternative coverage, minimum allele frequency, minimum allele count and missing-data thresholds without repeatedly parsing the original MPILEUP.
+
+Keep this output optional because it can be large.
+
+## 10. Address reported GitHub issues
+
+Systematically investigate and resolve:
+
+### Issue #7
+
+Correct Python 3 incompatibilities and crashes when using absolute maximum coverage.
+
+### Issue #12
+
+Validate that the installed `parallel` executable is GNU Parallel rather than another program with the same name.
+
+If the redesigned workflow no longer requires GNU Parallel, remove this dependency entirely.
+
+### Issue #13
+
+Investigate contig-name handling.
+
+Recognize that AWK's `substr($1,2)` removes the first character rather than restricting the output to two characters.
+
+Nevertheless, eliminate assumptions about contig-name lengths and avoid using contig identifiers directly as temporary filenames.
+
+### Issue #14
+
+Correct malformed MPILEUP test data.
+
+Add tests detecting inconsistent nucleotide and quality-string lengths.
+
+### Issue #15
+
+Correct empirical maximum coverage percentile estimation and add regression tests based on the reported example.
+
+### Issue #16
+
+Clarify that minimum coverage is evaluated per sequencing library, not across the sum of all libraries.
+
+Document precisely how low-coverage libraries affect missing-data filtering.
+
+Record the resolution of each issue in the changelog.
+
+Do not automatically close GitHub issues, push commits, publish releases or modify remote repositories.
+
+## 11. Improve command-line interface and software robustness
+
+Preserve existing PoolSNP invocation syntax wherever possible.
+
+Internally, use a robust argument parser.
+
+Add a clear help message and:
+
+```bash
+--version
+```
+
+Set the software version to:
+
+```text
+1.1.0
+```
+
+Validate:
+
+- Input file existence.
+- Reference file existence, where required.
+- Output paths.
+- Number of sequencing libraries.
+- Sample names.
+- Duplicate sample names.
+- Minimum coverage.
+- Maximum coverage.
+- Minimum allele count.
+- Minimum allele frequency.
+- Maximum missing-data fraction.
+- Base-quality thresholds.
+- CPU count.
+- Contig names.
+- Maximum coverage file consistency.
+
+Improve error handling throughout the Python and shell code.
+
+Where appropriate, use:
+
+```bash
+set -euo pipefail
+```
+
+Audit existing shell constructs before enabling strict error handling.
+
+Use safe temporary directories and automatic cleanup.
+
+Prevent concurrent runs from overwriting one another.
+
+Prevent accidental appending to outputs from previous runs.
+
+Write output files atomically where practical.
+
+Ensure that failures produce nonzero exit codes and do not leave apparently successful but incomplete final outputs.
+
+Avoid hardcoded absolute paths.
+
+Minimize external software dependencies.
+
+## 12. Add comprehensive quality-control reporting
+
+Generate a machine-readable QC report, preferably TSV or JSON.
+
+Include:
+
+```text
+Number of input positions
+Number of processed contigs
+Number of sequencing libraries
+Number of malformed positions
+Number of valid positions
+Number of positions failing coverage filters
+Number of positions failing deletion filters
+Number of positions failing missing-data filters
+Number of positions failing minimum allele count
+Number of positions failing minimum allele frequency
+Number of monomorphic positions
+Number of biallelic SNPs
+Number of multiallelic SNPs
+Number of reported SNPs
+Per-library missing-data fractions
+Per-library coverage summaries
+Maximum coverage thresholds
+Runtime per processing stage
+Software version
+Complete command-line parameters
+Calling mode
+Coverage mode
+Percentile method
+```
+
+Distinguish between site-level and library-level statistics.
+
+Document whether filter categories are mutually exclusive or overlapping.
+
+Provide periodic progress reporting to standard error without interfering with standard output or piped workflows.
+
+## 13. Establish automated tests
+
+Use pytest or an appropriate equivalent.
+
+Create a comprehensive test suite, including both unit tests and end-to-end integration tests.
+
+### Maximum coverage tests
+
+Test:
+
+- Known empirical coverage distributions.
+- Percentile boundaries.
+- Zero coverage.
+- Single-position contigs.
+- Single-library MPILEUP files.
+- Multiple libraries.
+- Absolute thresholds.
+- Very high coverage outliers.
+- Long contig names.
+- Thousands of short contigs.
+- First and last positions of each contig.
+- Final contig processing.
+- Compressed and uncompressed files.
+- Incorrect column counts.
+- Empty input.
+- Repeated noncontiguous contig identifiers.
+
+Compare histogram-derived thresholds against independently calculated nearest-rank quantiles from sorted coverage vectors.
+
+### MPILEUP parser tests
+
+Test all supported MPILEUP syntax, including complex combinations of indels, read-start markers, read-end markers, strand-specific observations and base qualities.
+
+Where feasible, compare results against independently generated expected allele counts or MPILEUP data generated from small synthetic BAM files using SAMtools.
+
+### SNP-calling tests
+
+Test:
+
+- Monomorphic sites.
+- Biallelic sites.
+- Triallelic sites.
+- All four canonical nucleotide alleles.
+- Reference allele absent from all libraries.
+- Minimum allele count boundaries.
+- Minimum allele frequency boundaries.
+- Minimum and maximum coverage boundaries.
+- Missing-data boundaries.
+- Libraries with excessive coverage.
+- Libraries with insufficient coverage.
+- Alternative alleles occurring exclusively in invalid libraries.
+- Order independence of allele filtering.
+- Low-frequency sequencing errors.
+- Population-specific alleles.
+- Correct and legacy calling modes.
+
+Include this specific regression example:
+
+```text
+Library 1: A=30, T=0
+Library 2: A=30, T=0
+Library 3: A=30, T=0
+Library 4: A=0,  T=500
+```
+
+If library 4 exceeds the maximum coverage threshold, it must not cause the position to be reported as polymorphic in corrected mode.
+
+### VCF tests
+
+Test:
+
+- Correct REF and ALT ordering.
+- AD cardinality.
+- AF cardinality.
+- Missing samples.
+- Zero allele counts.
+- Multiallelic variants.
+- Header consistency.
+- Compression and indexing.
+- Compatibility with bcftools.
+- Compatibility with pysam.
+
+### Parallelization tests
+
+Ensure that output records and QC counts are identical when using:
+
+```text
+1 CPU
+2 CPUs
+4 CPUs
+8 CPUs
+```
+
+Ignore inherently variable metadata such as execution time when comparing outputs.
+
+Test deterministic output ordering, worker failures and propagation of exceptions.
+
+## 14. Performance benchmarking
+
+Create a reproducible benchmarking framework in:
+
+```text
+benchmarks/
+```
+
+Generate realistic synthetic MPILEUP datasets with configurable:
+
+- Number of genomic positions.
+- Number of pooled sequencing libraries.
+- Mean coverage.
+- Coverage heterogeneity.
+- Number of contigs.
+- SNP density.
+- Sequencing error rate.
+- Missing-data rate.
+- Indel frequency.
+- Random seed.
+
+Benchmark different sample sizes:
+
+```text
+10 libraries
+25 libraries
+50 libraries
+100 libraries
+200 libraries
+```
+
+Benchmark both chromosome-scale and fragmented genome assemblies.
+
+Benchmark CPU configurations:
+
+```text
+1
+2
+4
+8
+16
+```
+
+Use only CPU counts and dataset sizes appropriate for the available hardware.
+
+Compare:
+
+1. Original PoolSNP.
+2. PoolSNP 1.1 legacy-compatible mode.
+3. PoolSNP 1.1 corrected mode.
+4. Raw versus high-quality coverage estimation.
+5. Different decompression strategies.
+6. Different chunk sizes.
+7. Different numbers of worker processes.
+
+Measure:
+
+```text
+Maximum coverage runtime
+SNP-calling runtime
+Total wall-clock runtime
+User CPU time
+System CPU time
+Peak RAM
+Temporary disk usage
+Output file sizes
+Positions processed per second
+Library-position observations processed per second
+```
+
+Use tools such as:
+
+```bash
+/usr/bin/time -v
+```
+
+Use Python profiling where appropriate:
+
+```bash
+python -m cProfile
+```
+
+Identify the dominant remaining computational bottlenecks.
+
+Optimize based on measured results rather than assumptions.
+
+An aspirational target is a 5–10-fold improvement in maximum coverage runtime for large multisample datasets, but do not claim this improvement unless demonstrated empirically.
+
+Do not fabricate benchmark results.
+
+## 15. Assess scientific consequences of the corrected algorithm
+
+Compare original and corrected SNP calls.
+
+Quantify:
+
+```text
+Number of SNPs shared between versions
+Number of SNPs unique to the original version
+Number of SNPs unique to the corrected version
+Jaccard similarity
+Differences in maximum coverage thresholds
+Differences in missing-data fractions
+Differences in allele counts
+Differences in allele frequencies
+Differences in multiallelic SNP representation
+```
+
+Where possible, attribute discrepancies to individual changes:
+
+- Corrected coverage percentile.
+- Corrected first-position handling.
+- Fixed allele-frequency denominator.
+- Coverage filtering before SNP discovery.
+- Consistent coverage definition.
+- Improved MPILEUP parsing.
+
+Separate differences caused by biological filtering from differences caused solely by VCF formatting.
+
+Implement targeted comparisons that isolate individual methodological changes.
+
+For simulated datasets with known true variants, evaluate sensitivity, precision and false discovery rates.
+
+Do not assume that all SNPs unique to the corrected implementation are necessarily correct or that all SNPs unique to the original implementation are necessarily false positives.
+
+## 16. Documentation
+
+Update the README comprehensively.
+
+Include:
+
+- Installation.
+- Dependencies.
+- Quick-start example.
+- Existing command-line compatibility.
+- Input format requirements.
+- New command-line arguments.
+- Corrected SNP-calling algorithm.
+- Maximum coverage calculation.
+- Coverage definitions.
+- Legacy compatibility.
+- VCF field definitions.
+- Missing-data handling.
+- Optional sync output.
+- Parallelization.
+- Recommended settings.
+- Troubleshooting.
+- Performance benchmarks.
+- Scientific differences from previous PoolSNP versions.
+
+Create or update:
+
+```text
+CHANGELOG.md
+DEVELOPMENT.md
+docs/ALGORITHM.md
+docs/MIGRATION.md
+docs/BENCHMARKS.md
+```
+
+Explain why some datasets may yield different SNP calls under PoolSNP 1.1.
+
+Do not describe scientifically meaningful changes as mere performance optimizations.
+
+Preserve original authorship, citation information and licensing.
+
+## 17. Continuous integration
+
+Implement GitHub Actions for automated testing.
+
+Include:
+
+- Supported Python versions.
+- Unit tests.
+- Integration tests.
+- VCF validation.
+- A small reproducible benchmark smoke test.
+- Basic linting.
+- Dependency installation.
+
+Ensure tests can also be run locally using a simple command such as:
+
+```bash
+python -m pytest -v
+```
+
+Keep continuous integration computationally lightweight.
+
+## 18. Implementation principles
+
+Throughout the development process:
+
+- Prefer simple, maintainable algorithms.
+- Avoid unnecessary dependencies.
+- Avoid premature optimization.
+- Do not introduce a C++ or Rust backend in this release.
+- Use profiling to justify computational optimizations.
+- Ensure bounded memory consumption.
+- Design for HPC environments and network-mounted filesystems.
+- Preserve deterministic behavior.
+- Prioritize scientific correctness over runtime.
+- Preserve existing user files and unrelated code.
+- Do not silently change biological assumptions.
+- Do not suppress errors to make tests pass.
+- Do not hardcode expected test results into production code.
+- Do not weaken tests to accommodate incorrect implementations.
+
+## 19. Final deliverables
+
+Complete the implementation directly within the repository.
+
+At the end, provide:
+
+1. A working PoolSNP 1.1.0 implementation.
+2. A streaming maximum coverage algorithm.
+3. A shared, validated MPILEUP parser.
+4. A combined SNP-calling and bad-site workflow.
+5. Corrected and legacy calling modes.
+6. Improved multicore processing.
+7. Standards-compliant VCF output.
+8. Optional reusable allele-count output.
+9. Automated regression and integration tests.
+10. Reproducible benchmark scripts.
+11. Actual benchmark results obtained on available hardware.
+12. Updated documentation.
+13. A complete changelog.
+14. A summary of all modified and newly created files.
+15. A summary of unresolved issues or limitations.
+
+The final report must explicitly distinguish:
+
+- Confirmed and corrected bugs.
+- Computational optimizations.
+- Methodological changes.
+- Backwards-incompatible changes.
+- Measured performance improvements.
+- Performance improvements that remain unverified.
+- Tests that passed.
+- Tests that failed or could not be executed.
+
+The release must not be considered complete merely because the software executes successfully. Scientific correctness, reproducibility, regression testing and documented behavior are essential acceptance criteria.
+
+Begin by inspecting the repository, establishing the original behavior and creating the implementation checklist. Subsequently, proceed through the complete implementation and validation autonomously.

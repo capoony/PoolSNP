@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0 (unreleased)
+## 1.1.0
 
 Development version. The changes below cover the GitHub issues reviewed for
 PoolSNP v1.1 (section 10 of `prompts/1_1.txt`). Issues were not closed on GitHub
