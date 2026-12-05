@@ -490,11 +490,9 @@ is right. Compare the bad-sites and QC outputs of both runs to see which rule ch
 
 ## Authors, citation and license
 
-PoolSNP was written by Martin Kapun (`# Author: Martin Kapun` in the scripts). `scripts/PoolSnp.py` also
-carries the line `edits by Siyuan Feng`. The original PoolSNP 1.0.5 script, its README and its licence are
+PoolSNP was written by Martin Kapun (`# Author: Martin Kapun` in the scripts). scripts/PoolSnp.py contains edits by Siyuan Feng. The original PoolSNP 1.0.5 script, its README and its licence are
 preserved in the git history (commit 0197a5c).
 
-**Citation.** No citation or DOI is recorded in this repository. Please cite the project through its
-repository and the bioconda recipe until a citation is provided by the maintainers.
+**Citation.** Kapun, M., Barrón, M. G., Staubach, F., Obbard, D. J., Wiberg, R. A. W., Vieira, J., Goubert, C., Rota-Stabelli, O., Kankare, M., Bogaerts-Márquez, M., Haudry, A., Waidele, L., Kozeretska, I., Pasyukova, E. G., Loeschcke, V., Pascual, M., Vieira, C. P., Serga, S., Montchamp-Moreau, C., … González, J. (2020). Genomic Analysis of European Drosophila melanogaster Populations Reveals Longitudinal Structure, Continent-Wide Selection, and Previously Unknown DNA Viruses. Molecular Biology and Evolution, 37(9), 2661–2678. https://doi.org/10.1093/molbev/msaa120
 
 **License.** Apache License, Version 2.0 (see `LICENSE`).
