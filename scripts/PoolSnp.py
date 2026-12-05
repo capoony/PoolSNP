@@ -1,7 +1,12 @@
+import os
 import sys
-from collections import defaultdict as d
-import re
+import time
 from optparse import OptionParser, OptionGroup
+from maxcov import load_max_cov
+from mpileup import MpileupError
+import poolsnp_core
+import qc
+import snpcalling
 
 # Author: Martin Kapun
 # edits by  Siyuan Feng
@@ -71,294 +76,165 @@ parser.add_option(
     dest="AS",
     help="1 if all sites should be report; 0 if only polymorphic sites",
 )
+parser.add_option(
+    "--calling-mode",
+    dest="calling_mode",
+    default=snpcalling.CORRECTED,
+    help="'corrected' (default) or 'legacy' (reproduces PoolSNP v1.05 filtering)",
+)
+parser.add_option(
+    "--bad-sites",
+    dest="badsites",
+    default=None,
+    help="optional output file: per-position library coverage flags (1 = fails coverage); "
+    "written in the same pass as the VCF",
+)
+parser.add_option(
+    "--coverage-mode",
+    dest="coverage_mode",
+    default=snpcalling.RAW,
+    help="coverage definition for library filtering: 'raw' (default, reported DEPTH) or 'hq' (canonical high-quality)",
+)
+parser.add_option(
+    "--vcf-format",
+    dest="vcf_format",
+    default="legacy",
+    help="'legacy' (default; GT:RD:AD:DP:FREQ, unchanged for downstream users) or 'standard' "
+    "(AD:DP:AF with AD = reference then ALT counts, six-decimal AF, no pseudo-genotype)",
+)
+parser.add_option(
+    "--sync-out",
+    dest="syncout",
+    default=None,
+    help="optional output file: unfiltered A:T:C:G:N:DEL counts per library for every "
+    "position, in the PoPoolation2 sync layout (no header; written in the same pass)",
+)
+parser.add_option(
+    "--jobs",
+    dest="jobs",
+    default=1,
+    help="number of worker processes (default 1; output is identical for any value)",
+)
+parser.add_option(
+    "--chunk-lines",
+    dest="chunk_lines",
+    default=5000,
+    help="MPILEUP lines per work unit sent to a worker (default 5000)",
+)
+parser.add_option(
+    "--qc-out",
+    dest="qc_out",
+    default=None,
+    help="optional output file for the QC report (TSV); written only when the run succeeds",
+)
+parser.add_option(
+    "--percentile-method",
+    dest="percentile_method",
+    default="nearest-rank",
+    help="how the maximum-coverage percentile was computed, for the QC report: "
+    "'nearest-rank' (default) or 'legacy' (v1.05)",
+)
+parser.add_option(
+    "--report-max-cov",
+    dest="report_max_cov",
+    default=None,
+    help="the maximum-coverage value as the user gave it, for the QC report (the shell passes "
+    "this when it replaces a percentile with a threshold file)",
+)
 parser.add_option_group(group)
 (options, args) = parser.parse_args()
+snpcalling.validate_modes(options.calling_mode, options.coverage_mode)
 
 
 ################################### functions ######################################
 
 
 def load_data(x):
-    """ import data either from a gzipped or or uncrompessed file or from STDIN"""
+    """import data either from a gzipped or or uncrompessed file or from STDIN"""
     import gzip
 
     if x == "-":
         y = sys.stdin
     elif x.endswith(".gz"):
-        y = gzip.open(x, "r")
+        y = gzip.open(x, "rt", encoding="latin-1")
     else:
-        y = open(x, "r")
+        y = open(x, "r", encoding="latin-1")
     return y
-
-
-def keywithmaxvalue(d):
-    """ This function resturns the key for the maximum value in a dictionary"""
-    newhash = d(list)
-    for k, v in d.items():
-        newhash[v].append(k)
-    return newhash[max(newhash.keys())]
-
-
-def splitter(l, n):
-    """ This generator function returns equally sized cunks of an list"""
-    # credit: Meric Lieberman, 2012
-    i = 0
-    chunk = l[:n]
-    while chunk:
-        yield chunk
-        i += n
-        chunk = l[i: i + n]
-
-
-def extract_indel(l, sign):
-    """ This function returns an Indel from a sequence string in a pileup"""
-    position = l.index(sign)
-    numb = ""
-    i = 0
-    while True:
-        if l[position + 1 + i].isdigit():
-            numb += l[position + 1 + i]
-            i += 1
-        else:
-            break
-
-    seqlength = int(numb)
-    sequence = l[position: position + i + 1 + seqlength]
-    indel = sequence.replace(numb, "")
-
-    return sequence, indel
 
 
 ################################## parameters ########################################
 
+if options.vcf_format not in ("legacy", "standard"):
+    sys.exit("PoolSnp.py: error: --vcf-format must be 'legacy' or 'standard', got '%s'" % options.vcf_format)
 
-data = options.m
+jobs = int(options.jobs)
+chunk_lines = int(options.chunk_lines)
+if jobs < 1:
+    sys.exit("PoolSnp.py: error: --jobs must be at least 1")
+if chunk_lines < 1:
+    sys.exit("PoolSnp.py: error: --chunk-lines must be at least 1")
+
 minimumcov = int(options.minc)
-minimumcount = int(options.mint)
-minimumfreq = float(options.minf)
-missfrac = float(options.mis)
-baseqthreshold = int(options.b)
 phred = float(options.c)
-
-
-############################ calculate PHRED cutoff  #############################
-
 # calculate correct PHRED score cutoff: ASCII-pc
-
-if phred >= 1.0 and phred < 1.8:
-    pc = 64
-else:
-    pc = 33
+pc = 64 if (phred >= 1.0 and phred < 1.8) else 33
 
 ############################ get MAX coverage threshold  #############################
-maximumcov = d(list)
-for l in open(options.max, "r"):
-    if l.startswith("#") or l.startswith("calculating"):
-        continue
-    k, v = l.split("\t")
-    maximumcov[k] = [int(x) for x in v.split(",")]
-# print maximumcov
-############################ parse MPILEUP ###########################################
+# one absolute threshold for all contigs and libraries, or a contig-specific file
+absolute_max, maximumcov = load_max_cov(options.max)
 
-# parse mpileup and store alternative alleles:
+cfg = poolsnp_core.Config(
+    minimumcov=minimumcov,
+    minimumcount=int(options.mint),
+    minimumfreq=float(options.minf),
+    missfrac=float(options.mis),
+    baseqthreshold=int(options.b),
+    pc=pc,
+    absolute_max=absolute_max,
+    maximumcov=maximumcov,
+    allsites=options.AS,
+    calling_mode=options.calling_mode,
+    coverage_mode=options.coverage_mode,
+    vcf_format=options.vcf_format,
+    write_sync=options.syncout is not None,
+)
 
-for line in load_data(data):
-    if len(line.split("\t")) < 2:
-        continue
+badsites_out = open(options.badsites, "w") if options.badsites else None
+sync_out = open(options.syncout, "w") if options.syncout else None
 
-    k = line[:-1].split("\t")
-    CHR, POS, REF = k[:3]
+############################ parse MPILEUP and write output ###########################
 
-    # only keep chromosomal arms with maximum coverage threshold
-    if CHR not in maximumcov:
-        # print CHR
-        continue
+library_names = [x for x in (options.n or "").split(",") if x]
+qc_counts = qc.QCCounts() if options.qc_out else None
+run_started = time.time()
+try:
+    with load_data(options.m) as handle:
+        poolsnp_core.run(handle, cfg, sys.stdout, badsites_out,
+                         jobs=jobs, chunk_lines=chunk_lines, sync_out=sync_out,
+                         qc=qc_counts)
+except MpileupError as error:
+    sys.exit("PoolSnp.py: error: " + str(error))
+finally:
+    if badsites_out is not None:
+        badsites_out.close()
+    if sync_out is not None:
+        sync_out.close()
 
-    div = list(splitter(k, 3))
-    libraries = div[1:]
-    # loop through libraries
-    totalalleles = d(int)
-    alleles = d(lambda: d(int))
-
-    for j in range(len(libraries)):
-        alleles[j]
-        nuc = libraries[j][1]
-        qualities = libraries[j][2]
-
-        # test if seq-string is empty
-        if nuc == "*":
-            continue
-
-        # find and remove read indices and mapping quality string
-        nuc = re.sub(r"\^.", r"", nuc)
-        nuc = nuc.replace("$", "")
-
-        # find and remove InDels
-        while "+" in nuc or "-" in nuc:
-            if "+" in nuc:
-                insertion, ins = extract_indel(nuc, "+")
-                nuc = nuc.replace(insertion, "")
-            else:
-                deletion, dele = extract_indel(nuc, "-")
-                nuc = nuc.replace(deletion, "")
-
-        # test for base quality threshold (if below: ignore nucleotide)
-        # print len(nuc),len(qualities)
-        nuc = "".join(
-            [
-                nuc[x]
-                for x in range(len(nuc))
-                if ord(qualities[x]) - pc >= baseqthreshold
-            ]
-        )
-        nuc = "".join([nuc[x] for x in range(len(nuc)) if nuc[x] != "*"])
-
-        # read all alleles
-        for i in range(len(nuc)):
-
-            # ignore single nucleotide deletions
-            if nuc[i] == "*":
-                continue
-            # count nucleotides similar to reference base
-            if nuc[i] == "," or nuc[i] == ".":
-                totalalleles[REF] += 1
-                alleles[j][REF] += 1
-                continue
-            # count alternative nucleotides
-            totalalleles[nuc[i].upper()] += 1
-            alleles[j][nuc[i].upper()] += 1
-
-    # test if SNPs pass minimum count / minimum frequency threshold:
-    # print(totalalleles)
-    for allele, counts in totalalleles.copy().items():
-        if (
-            counts < minimumcount
-            or counts / float(sum(totalalleles.values())) < minimumfreq
-        ):
-            del totalalleles[allele]
-
-    # test if site is polymorphic
-    if options.AS == "0":
-        if len(totalalleles) < 2:
-            # print CHR,POS,"non-poly",totalalleles
-            continue
-
-    # create output for VCF
-    ADP = sum(totalalleles.values()) / len(libraries)
-    ALT = []
-    # set alternative allele order:
-    for i in ["A", "T", "C", "G"]:
-        if i == REF:
-            continue
-        if i not in totalalleles:
-            continue
-        ALT.append(i)
-
-    if ALT == []:
-        ALT.append(".")
-
-    # set ADP,NC,GT,AD and DP
-    ADP = sum(totalalleles.values()) / len(libraries)
-    samplelist = []
-    miss = 0
-
-    for j in range(len(libraries)):
-        # make empty entry if no allele counts for sample
-        if j not in alleles:
-            samplelist.append("./.:.:.:.:.")
-            miss += 1
-            continue
-
-        alleleh = alleles[j]
-        # remove alleles not counted in all samples
-        for k, v in alleleh.copy().items():
-            if k != REF and k not in ALT:
-                del alleleh[k]
-        GT, AD, RD, FREQ, NC = [], [], 0, [], 0
-        DP = sum(alleleh.values())
-
-        # test if mincoverage is still reached or if the maxcoverage is still exceeded when removing alleles that do not fullfill criteria; make empty entry if sample not fullfilling min/max coverage threshold
-        if DP < minimumcov or DP > maximumcov[CHR][j]:
-            samplelist.append("./.:.:.:.:.")
-            miss += 1
-            continue
-
-        # test if sample empty:
-        if "*" in alleleh or len(alleleh) == 0:
-            NC += 1
-            samplelist.append("./.:.:.:.:.")
-            miss += 1
-            continue
-
-        # test if population is fixed for REF allele
-        if len(alleleh) == 1 and REF in alleleh:
-            samplelist.append("0/0:" + str(DP) + ":0:" + str(DP) + ":0.0")
-            continue
-
-        # test if population is fixed for ALT allele
-        at = 0
-        if len(alleleh) == 1:
-            for i in range(len(ALT)):
-                if ALT[i] in alleleh:
-                    samplelist.append(
-                        str(i + 1)
-                        + "/"
-                        + str(i + 1)
-                        + ":0:"
-                        + str(DP)
-                        + ":"
-                        + str(DP)
-                        + ":1.0"
-                    )
-                    at = 1
-                    continue
-        if at == 1:
-            continue
-
-        # proceed if population not fixed
-        # set REF counts
-        if REF in alleleh:
-            GT.append(0)
-        # set ALT counts
-        for i in range(len(ALT)):
-            if ALT[i] in alleleh:
-                GT.append(i + 1)
-                AD.append(alleleh[ALT[i]])
-                RD = DP - sum(AD)
-                FREQ.append(
-                    round(alleleh[ALT[i]] / float(sum(alleleh.values())), 2))
-
-        samplelist.append(
-            "/".join([str(x) for x in GT])
-            + ":"
-            + str(RD)
-            + ":"
-            + ",".join([str(x) for x in AD])
-            + ":"
-            + str(DP)
-            + ":"
-            + ",".join([str(x) for x in FREQ])
-        )
-
-    # test if missing fraction of samples smaller than threshold:
-    if options.AS == "0":
-        if miss / float(len(libraries)) > missfrac:
-            # print CHR,POS,"missing fraction",miss/float(len(libraries))
-            continue
-
-    # write output
-    print(
-        CHR
-        + "\t"
-        + POS
-        + "\t.\t"
-        + REF
-        + "\t"
-        + ",".join(ALT)
-        + "\t.\t.\tADP="
-        + str(ADP)
-        + ";NC="
-        + str(NC)
-        + "\tGT:RD:AD:DP:FREQ\t"
-        + "\t".join(samplelist)
+if options.qc_out:
+    # written only after the run succeeded (an error exits above); the shell renames it
+    # into place only after the final outputs are complete
+    qc.write_report(
+        options.qc_out, qc_counts,
+        params={
+            "calling_mode": options.calling_mode, "coverage_mode": options.coverage_mode,
+            "percentile_method": options.percentile_method,
+            "vcf_format": options.vcf_format, "min_cov": options.minc,
+            "max_cov": options.report_max_cov or options.max, "min_count": options.mint, "min_freq": options.minf,
+            "miss_frac": options.mis, "base_quality": options.b, "allsites": options.AS,
+            "jobs": jobs,
+            "command": os.environ.get("POOLSNP_COMMAND") or " ".join(sys.argv),
+        },
+        runtimes=[("pass", time.time() - run_started)],
+        n_contigs=len(qc_counts.contigs), n_libraries=len(library_names),
+        libraries=library_names,
     )
