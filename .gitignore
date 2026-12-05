@@ -1,1 +1,9 @@
 TestResult/
+
+# benchmarks: generated datasets, run outputs and the extracted original code
+benchmarks/data/
+benchmarks/_original_v1.05/
+
+# python caches
+__pycache__/
+*.pyc

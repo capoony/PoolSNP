@@ -1,8 +1,10 @@
 import sys
 from collections import defaultdict as d
-import re
 from optparse import OptionParser, OptionGroup
 import gzip
+from maxcov import load_max_cov
+from mpileup import MpileupError, parse_library
+import snpcalling
 
 # Author: Martin Kapun
 
@@ -38,8 +40,15 @@ parser.add_option("--base-quality-threshold", dest="b",
 parser.add_option("--coding", dest="c",
                   help="the Illumina FASTQ quality coding", default=1.8)
 
+parser.add_option(
+    "--coverage-mode",
+    dest="coverage_mode",
+    default=snpcalling.RAW,
+    help="coverage definition, must match PoolSnp.py: 'raw' (default) or 'hq'",
+)
 parser.add_option_group(group)
 (options, args) = parser.parse_args()
+snpcalling.validate_modes(snpcalling.CORRECTED, options.coverage_mode)
 
 
 ################################### functions ######################################
@@ -74,24 +83,6 @@ def splitter(l, n):
         chunk = l[i:i + n]
 
 
-def extract_indel(l, sign):
-    ''' This function returns an Indel from a sequence string in a pileup'''
-    position = l.index(sign)
-    numb = ""
-    i = 0
-    while True:
-        if l[position + 1 + i].isdigit():
-            numb += l[position + 1 + i]
-            i += 1
-        else:
-            break
-
-    seqlength = int(numb)
-    sequence = l[position:position + i + 1 + seqlength]
-    indel = sequence.replace(numb, "")
-
-    return sequence, indel
-
 ################################## parameters ########################################
 
 
@@ -111,12 +102,8 @@ else:
     pc = 33
 
 ############################ get MAX coverage threshold  #############################
-maximumcov = d(list)
-for l in open(options.max, "r"):
-    if l.startswith("#") or l.startswith("calculating"):
-        continue
-    k, v = l.split("\t")
-    maximumcov[k] = [int(x) for x in v.split(",")]
+# one absolute threshold for all contigs and libraries, or a contig-specific file
+absolute_max, maximumcov = load_max_cov(options.max)
 # print maximumcov
 ############################ parse MPILEUP ###########################################
 
@@ -130,53 +117,44 @@ for line in load_data(data):
     CHR, POS, REF = k[:3]
 
     # only keep chromosomal arms with maximum coverage threshold
-    if CHR not in maximumcov:
+    if absolute_max is None and CHR not in maximumcov:
         # print CHR
         continue
 
     div = list(splitter(k, 3))
     libraries = div[1:]
+    # per-library maximum coverage: absolute threshold or contig-specific values
+    if absolute_max is not None:
+        maxcovs = [absolute_max] * len(libraries)
+    else:
+        maxcovs = maximumcov[CHR]
     # loop through libraries
     totalalleles = d(int)
     alleles = d(lambda: d(int))
     covtest = []
 
     for j in range(len(libraries)):
-        alleles[j]
-        nuc = libraries[j][1]
-        qualities = libraries[j][2]
-
-        # test if seq-string is empty
-        if nuc == "*":
-            covtest.append(1)
-            continue
-
-        # find and remove read indices and mapping quality string
-        nuc = re.sub(r'\^.', r'', nuc)
-        nuc = nuc.replace('$', '')
-        cov = 0
-
-        # find and remove InDels
-        while "+" in nuc or "-" in nuc:
-            if "+" in nuc:
-                insertion, ins = extract_indel(nuc, "+")
-                nuc = nuc.replace(insertion, "")
-            else:
-                deletion, dele = extract_indel(nuc, "-")
-                nuc = nuc.replace(deletion, "")
-
-        # test for base quality threshold (if below: ignore nucleotide)
-        # print len(nuc),len(qualities)
-        nuc = "".join([nuc[x] for x in range(len(nuc)) if ord(
-            qualities[x]) - pc >= baseqthreshold])
-        nuc = "".join([nuc[x] for x in range(len(nuc)) if nuc[x] != "*"])
-
-        # ignore if coverage is below or above thresholds after filtering for 1) InDels and 2) base-quality
-        if len(nuc) < minimumcov or len(nuc) > maximumcov[CHR][j]:
+        # quality filtering, read markers, indels, deletions and reference skips are
+        # handled by the shared parser in scripts/mpileup.py
+        try:
+            obs = parse_library(
+                libraries[j][1],
+                libraries[j][2],
+                REF,
+                libraries[j][0],
+                baseqthreshold,
+                pc,
+                contig=CHR,
+                pos=POS,
+                library=j + 1,
+            )
+        except MpileupError as error:
+            sys.exit("bad-sites.py: error: " + str(error))
+        # the same library coverage definition as PoolSnp.py (raw or hq; section 5.3)
+        if snpcalling.library_missing(obs, minimumcov, maxcovs[j], options.coverage_mode):
             covtest.append(1)
         else:
             covtest.append(0)
-
     if len(set(covtest)) != 1:
         print(CHR + "\t" + POS + "\t" + "".join([str(x) for x in covtest]))
         continue
